@@ -32,13 +32,17 @@ static HRESULT DInputOpenDLL(HINSTANCE hinst)
 	);
 }
 
+extern const char* getConfigPath(void);
 DInput* DInputInit(HINSTANCE hinst, HWND hwnd) {
 	char filePath[MAX_PATH];
-	GetModuleFileNameA(NULL, filePath, sizeof(filePath));
-	PathRemoveFileSpecA(filePath);
-	PathCombineA(filePath, filePath, "Logs"); //Creates logs folder, required for PJ64 1.6
+#ifdef DOWS
+	strncpy(filePath, getConfigPath(), MAX_PATH);
+#else
+	strcpy_s(filePath, MAX_PATH, getConfigPath());
+#endif
+	PathAppendA(filePath, "Logs"); //Creates logs folder, required for PJ64 1.6
 	CreateDirectoryA(filePath, NULL);
-	PathCombineA(filePath, filePath, "Lunalog.txt"); //Creates or opens log file
+	PathAppendA(filePath, "Lunalog.txt"); //Creates or opens log file
 	FILE* fptr;
 	errno_t err = fopen_s(&fptr, filePath, "w");
 	if (err)
@@ -102,7 +106,7 @@ DInput* DInputInit(HINSTANCE hinst, HWND hwnd) {
 		fclose(fptr);
 	}
 
-	return lpdiKeyboard;
+	return (DInput*)lpdiKeyboard;
 }
 
 void DInputDeinit(DInput* i)

@@ -1,7 +1,9 @@
 #include "gui.h"
 #include "resource.h"
 #include "config.h"
-#include <windowsx.h>
+#ifndef DOWS
+#include <windowsx.h> // Not present in the DOWS SDK; unused there.
+#endif
 #include <shlwapi.h>
 #include <stdlib.h>
 #include <shellapi.h>
@@ -19,7 +21,7 @@ static void setFloatEditBoxContent(HWND hwndDlg, int nIDDlgItem, float* returnVa
 static void resetButtonLabels(HWND hwndDlg);
 static void setListRow(HWND hwndDlg, int Index, int Key, float multX, float multY);
 
-static BOOL CALLBACK DlgProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARAM lParam)
+static INT_PTR CALLBACK DlgProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARAM lParam)
 {
     static BYTE selectedKey = 0;
     static int selectedIndex = 0;

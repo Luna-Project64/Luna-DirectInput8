@@ -12,7 +12,10 @@
 
 HWND hMainWindowVariable;
 
-extern HINSTANCE DINPUT_instance;
+#ifndef DOWS
+extern
+#endif
+HINSTANCE DINPUT_instance;
 #define hModuleVariable DINPUT_instance
 
 static DInput* gKeyboard = NULL;
@@ -239,3 +242,36 @@ EXPORT void CALL PluginLoaded(void)
 EXPORT void CALL WM_KeyUp(WPARAM wParam, LPARAM lParam) {
     //stuff here later
 }*/
+
+#ifdef DOWS
+#include <dlfcn.h>
+#include <stdlib.h>
+
+static BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, LPVOID reserved )
+{
+    switch(reason)
+    {
+      case DLL_PROCESS_ATTACH:
+        DINPUT_instance = hinst;
+        break;
+      case DLL_PROCESS_DETACH:
+        break;
+    }
+    return TRUE;
+}
+
+extern void dows_dll_register(const char* name, void* dllMain, HMODULE hm);
+
+__attribute__((visibility("hidden"))) IMAGE_DOS_HEADER __ImageBase;
+
+__attribute__((constructor))
+static void _enter()
+{
+    Dl_info info;
+    if (!dladdr((void *)_enter, &info))
+        abort();
+
+    dows_dll_register(info.dli_fname, (void*) DllMain, (HMODULE) &__ImageBase);
+}
+#endif
+

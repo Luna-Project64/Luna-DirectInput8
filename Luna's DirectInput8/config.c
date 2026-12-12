@@ -1,18 +1,31 @@
 #include "config.h"
 #include <shlwapi.h>
 #include <ShlObj.h>
+#ifndef DOWS
 #include <KnownFolders.h>
+#endif
+
+#ifndef _ERRNO_T_DEFINED
+#define _ERRNO_T_DEFINED
+typedef int errno_t;
+#endif
 
 extern char gPluginConfigDir[MAX_PATH];
+
+Config config;
 
 /**
  * Returns the path of the config file, creating the containing folders if they don't already exist.
  */
-static const char* getConfigPath(void) {
+const char* getConfigPath(void) {
     static char configPath[MAX_PATH];
     if (*gPluginConfigDir)
     {
+#ifdef DOWS
+        strncpy(configPath, gPluginConfigDir, MAX_PATH);
+#else
         strcpy_s(configPath, MAX_PATH, gPluginConfigDir);
+#endif
     }
     else
     {
