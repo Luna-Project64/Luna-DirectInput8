@@ -12,14 +12,101 @@ static HINSTANCE sInstance;
 static HWND parentVariable;
 static DInput* sKeyboard = NULL;
 
+#define TIMER_KEYSCAN 1
+#define INTERVAL_KEYSCAN 50
+#define KEYSCAN_MAX_POLLS 100
+
+static struct {
+    BOOL running;
+    int dlgItem;
+    BYTE* target;
+    int polls;
+    HWND hBlocker;
+    HWND hFocus;
+} sScan;
+
 static void getEditBoxContent(HWND hWndDlg, int nIDDlgItem, BYTE* returnVariable);
 static void getFloatEditBoxContent(HWND hwndDlg, int nIDDlgItem, float* returnVariable);
 static void getConfigKey(HWND hwndDlg, int nIDDlgItem, BYTE* returnVariable);
+static void stopKeyScan(HWND hwndDlg);
+static BOOL pollKeyScan(HWND hwndDlg);
 static void setButtonLabel(HWND hwndDlg, int nIDDlgItem, BYTE returnVariable);
 static void setEditBoxContent(HWND hwndDlg, int nIDDlgItem, BYTE* returnVariable);
 static void setFloatEditBoxContent(HWND hwndDlg, int nIDDlgItem, float* returnVariable);
 static void resetButtonLabels(HWND hwndDlg);
 static void setListRow(HWND hwndDlg, int Index, int Key, float multX, float multY);
+
+#define BLOCKER_CLASS "LunaDInputBlockerClass"
+
+static LRESULT CALLBACK BlockerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    PAINTSTRUCT ps;
+
+    switch (msg) {
+    case WM_CREATE:
+        return 0;
+    case WM_PAINT:
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
+        return 0;
+    default:
+        return DefWindowProc(hwnd, msg, wParam, lParam);
+    }
+}
+
+static BOOL initOverlay(void)
+{
+    static BOOL registered = FALSE;
+    WNDCLASSA wc;
+
+    if (registered)
+        return TRUE;
+
+    memset(&wc, 0, sizeof(wc));
+    wc.style = 0;
+    wc.lpfnWndProc = BlockerProc;
+    wc.hInstance = sInstance;
+    wc.hCursor = NULL;
+    wc.hbrBackground = NULL;
+    wc.lpszClassName = BLOCKER_CLASS;
+
+    registered = RegisterClassA(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    return registered;
+}
+
+static HWND makeOverlay(HWND owner)
+{
+    HWND hwnd;
+    RECT size;
+
+    if (!initOverlay())
+        return NULL;
+
+    GetWindowRect(owner, &size);
+
+    hwnd = CreateWindowExA(
+        WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        BLOCKER_CLASS,
+        "Blocker",
+        WS_POPUP,
+        size.left,
+        size.top,
+        size.right - size.left,
+        size.bottom - size.top,
+        owner,
+        (HMENU)NULL,
+        sInstance,
+        (LPVOID)NULL);
+
+    if (!hwnd)
+        return NULL;
+
+    // for xlu purposes to ensure mouse gets captured
+    SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    return hwnd;
+}
 
 static INT_PTR CALLBACK DlgProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARAM lParam)
 {
@@ -62,7 +149,20 @@ static INT_PTR CALLBACK DlgProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARA
         resetButtonLabels(hwndDlg);
         break;
 
+    case WM_TIMER:
+        if (wParam == TIMER_KEYSCAN && sScan.running) {
+            if (pollKeyScan(hwndDlg) || ++sScan.polls >= KEYSCAN_MAX_POLLS)
+                stopKeyScan(hwndDlg);
+            break;
+        }
+        return FALSE;
+
+    case WM_DESTROY:
+        stopKeyScan(hwndDlg);
+        return FALSE;
+
     case WM_CLOSE:
+        stopKeyScan(hwndDlg);
         loadConfig();
         EndDialog(hwndDlg, 0);
         DInputDeinit(sKeyboard);
@@ -113,12 +213,14 @@ static INT_PTR CALLBACK DlgProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARA
         switch (wParam)
         {
         case IDCANCEL:
+            stopKeyScan(hwndDlg);
             loadConfig();
             EndDialog(hwndDlg, 0);
             DInputDeinit(sKeyboard);
             sKeyboard = NULL;
             break;
         case IDOK:
+            stopKeyScan(hwndDlg);
             saveConfig();
             EndDialog(hwndDlg, 0);
             DInputDeinit(sKeyboard);
@@ -255,24 +357,58 @@ static void getFloatEditBoxContent(HWND hwndDlg, int nIDDlgItem, float* returnVa
     }
 }
 
-void getConfigKey(HWND hwndDlg, int nIDDlgItem, BYTE* returnVariable) {
-    int i, j;
-    for (j = 0; j < 100; j++) {
-        struct DInputState state = DInputGetKeys(sKeyboard, sInstance, hwndDlg);
-        BYTE* deviceState = state.deviceState;
-        deviceState[0] = 0;
-        for (i = 0; i < sizeof(state.deviceState); i++) {
-            if (deviceState[i] >> 7) {
-                *returnVariable = i;
-                setButtonLabel(hwndDlg, nIDDlgItem, *returnVariable);
-                break;
-            }
-        }
-        if (i < sizeof(state.deviceState)) {
-            break;
-        }
-        Sleep(50);
+static void getConfigKey(HWND hwndDlg, int nIDDlgItem, BYTE* returnVariable) {
+    if (sScan.running)
+        return;
+
+    sScan.dlgItem = nIDDlgItem;
+    sScan.target = returnVariable;
+    sScan.polls = 0;
+
+    if (pollKeyScan(hwndDlg))
+        return;
+
+    sScan.hFocus = SetFocus(NULL);
+    sScan.hBlocker = makeOverlay(hwndDlg);
+    if (!SetTimer(hwndDlg, TIMER_KEYSCAN, INTERVAL_KEYSCAN, NULL)) {
+        sScan.running = TRUE;
+        stopKeyScan(hwndDlg);
+        return;
     }
+    sScan.running = TRUE;
+}
+
+static BOOL pollKeyScan(HWND hwndDlg) {
+    int i;
+    struct DInputState state = DInputGetKeys(sKeyboard, sInstance, hwndDlg);
+    BYTE* deviceState = state.deviceState;
+    deviceState[0] = 0;
+    for (i = 0; i < (int)sizeof(state.deviceState); i++) {
+        if (deviceState[i] >> 7) {
+            *sScan.target = (BYTE)i;
+            setButtonLabel(hwndDlg, sScan.dlgItem, *sScan.target);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void stopKeyScan(HWND hwndDlg) {
+    if (!sScan.running)
+        return;
+
+    sScan.running = FALSE;
+    KillTimer(hwndDlg, TIMER_KEYSCAN);
+
+    if (sScan.hBlocker)
+        DestroyWindow(sScan.hBlocker);
+
+    sScan.hBlocker = NULL;
+
+    if (sScan.hFocus && IsWindow(sScan.hFocus))
+        SetFocus(sScan.hFocus);
+
+    sScan.hFocus = NULL;
 }
 
 static void setButtonLabel(HWND hwndDlg, int nIDDlgItem, BYTE returnVariable) {
