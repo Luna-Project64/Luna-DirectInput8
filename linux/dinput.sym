@@ -1,0 +1,16 @@
+PARALLEL_RSP_1.0 {
+  global:
+    CloseDLL;
+    DllConfig;
+    DllAbout;
+    GetDllInfo;
+    RomOpen;
+    RomClosed;
+    PluginLoaded;
+    SetSettingInfo;
+    SetSettingInfo2;
+    InitiateControllers;
+    GetKeys;
+  local:
+    *;
+};

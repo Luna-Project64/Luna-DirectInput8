@@ -1,30 +1,121 @@
-#include "pch.h"
 #include "gui.h"
 #include "resource.h"
 #include "config.h"
-#include <windowsx.h>
+#ifndef DOWS
+#include <windowsx.h> // Not present in the DOWS SDK; unused there.
+#endif
 #include <shlwapi.h>
 #include <stdlib.h>
 #include <shellapi.h>
 
+static HINSTANCE sInstance;
 static HWND parentVariable;
+static DInput* sKeyboard = NULL;
 
-static void getEditBoxContent(HWND hWndDlg, int nIDDlgItem, byte* returnVariable);
+#define TIMER_KEYSCAN 1
+#define INTERVAL_KEYSCAN 50
+#define KEYSCAN_MAX_POLLS 100
+
+static struct {
+    BOOL running;
+    int dlgItem;
+    BYTE* target;
+    int polls;
+    HWND hBlocker;
+    HWND hFocus;
+} sScan;
+
+static void getEditBoxContent(HWND hWndDlg, int nIDDlgItem, BYTE* returnVariable);
 static void getFloatEditBoxContent(HWND hwndDlg, int nIDDlgItem, float* returnVariable);
-static void getConfigKey(HWND hwndDlg, int nIDDlgItem, byte* returnVariable);
-static void setButtonLabel(HWND hwndDlg, int nIDDlgItem, byte returnVariable);
-static void setEditBoxContent(HWND hwndDlg, int nIDDlgItem, byte* returnVariable);
+static void getConfigKey(HWND hwndDlg, int nIDDlgItem, BYTE* returnVariable);
+static void stopKeyScan(HWND hwndDlg);
+static BOOL pollKeyScan(HWND hwndDlg);
+static void setButtonLabel(HWND hwndDlg, int nIDDlgItem, BYTE returnVariable);
+static void setEditBoxContent(HWND hwndDlg, int nIDDlgItem, BYTE* returnVariable);
 static void setFloatEditBoxContent(HWND hwndDlg, int nIDDlgItem, float* returnVariable);
 static void resetButtonLabels(HWND hwndDlg);
 static void setListRow(HWND hwndDlg, int Index, int Key, float multX, float multY);
 
-static BOOL CALLBACK DlgProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARAM lParam)
+#define BLOCKER_CLASS "LunaDInputBlockerClass"
+
+static LRESULT CALLBACK BlockerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    PAINTSTRUCT ps;
+
+    switch (msg) {
+    case WM_CREATE:
+        return 0;
+    case WM_PAINT:
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
+        return 0;
+    default:
+        return DefWindowProc(hwnd, msg, wParam, lParam);
+    }
+}
+
+static BOOL initOverlay(void)
+{
+    static BOOL registered = FALSE;
+    WNDCLASSA wc;
+
+    if (registered)
+        return TRUE;
+
+    memset(&wc, 0, sizeof(wc));
+    wc.style = 0;
+    wc.lpfnWndProc = BlockerProc;
+    wc.hInstance = sInstance;
+    wc.hCursor = NULL;
+    wc.hbrBackground = NULL;
+    wc.lpszClassName = BLOCKER_CLASS;
+
+    registered = RegisterClassA(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    return registered;
+}
+
+static HWND makeOverlay(HWND owner)
+{
+    HWND hwnd;
+    RECT size;
+
+    if (!initOverlay())
+        return NULL;
+
+    GetWindowRect(owner, &size);
+
+    hwnd = CreateWindowExA(
+        WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        BLOCKER_CLASS,
+        "Blocker",
+        WS_POPUP,
+        size.left,
+        size.top,
+        size.right - size.left,
+        size.bottom - size.top,
+        owner,
+        (HMENU)NULL,
+        sInstance,
+        (LPVOID)NULL);
+
+    if (!hwnd)
+        return NULL;
+
+    // for xlu purposes to ensure mouse gets captured
+    SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    return hwnd;
+}
+
+static INT_PTR CALLBACK DlgProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    static BYTE selectedKey = 0;
+    static int selectedIndex = 0;
+    static float selectedX = 0;
+    static float selectedY = 0;
+
     int i;
-    byte selectedKey = 0;
-    int selectedIndex;
-    float selectedX;
-    float selectedY;
     LVCOLUMNA LvColumn;
     LVITEMA LvItem;
     HWND hDlgItem;
@@ -32,16 +123,7 @@ static BOOL CALLBACK DlgProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARAM l
     switch (message)
     {
     case WM_INITDIALOG:
-        IDirectInputDevice8_Unacquire(lpdiKeyboard);
-        HRESULT result = IDirectInputDevice8_SetCooperativeLevel(lpdiKeyboard, hwndDlg, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND);
-        for (i = 0; i < 100; i++) {
-            HRESULT result = IDirectInputDevice8_Acquire(lpdiKeyboard);
-            if (result != DIERR_OTHERAPPHASPRIO) {
-                break;
-            }
-            Sleep(50);
-        }
-
+        sKeyboard = DInputInit(sInstance, hwndDlg);
         hDlgItem = GetDlgItem(hwndDlg, IDC_MODIFIERS);
         memset(&LvColumn, 0, sizeof(LvColumn));
         LvColumn.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
@@ -53,6 +135,7 @@ static BOOL CALLBACK DlgProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARAM l
         SendMessageA(hDlgItem, LVM_INSERTCOLUMNA, 1, (LPARAM)&LvColumn);
         LvColumn.pszText = "Y";
         SendMessageA(hDlgItem, LVM_INSERTCOLUMNA, 2, (LPARAM)&LvColumn);
+        LvItem = (LVITEMA){0};
         LvItem.mask = LVIF_TEXT;
         LvItem.cchTextMax = 256;
         LvItem.pszText = "Init";
@@ -66,18 +149,24 @@ static BOOL CALLBACK DlgProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARAM l
         resetButtonLabels(hwndDlg);
         break;
 
+    case WM_TIMER:
+        if (wParam == TIMER_KEYSCAN && sScan.running) {
+            if (pollKeyScan(hwndDlg) || ++sScan.polls >= KEYSCAN_MAX_POLLS)
+                stopKeyScan(hwndDlg);
+            break;
+        }
+        return FALSE;
+
+    case WM_DESTROY:
+        stopKeyScan(hwndDlg);
+        return FALSE;
+
     case WM_CLOSE:
+        stopKeyScan(hwndDlg);
         loadConfig();
         EndDialog(hwndDlg, 0);
-        IDirectInputDevice8_Unacquire(lpdiKeyboard);
-        IDirectInputDevice8_SetCooperativeLevel(lpdiKeyboard, parentVariable, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND);
-        for (i = 0; i < 100; i++) {
-            HRESULT result = IDirectInputDevice8_Acquire(lpdiKeyboard);
-            if (result != DIERR_OTHERAPPHASPRIO) {
-                break;
-            }
-            Sleep(50);
-        }
+        DInputDeinit(sKeyboard);
+        sKeyboard = NULL;
         break;
 
     case WM_NOTIFY:
@@ -124,30 +213,18 @@ static BOOL CALLBACK DlgProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARAM l
         switch (wParam)
         {
         case IDCANCEL:
+            stopKeyScan(hwndDlg);
             loadConfig();
             EndDialog(hwndDlg, 0);
-            IDirectInputDevice8_Unacquire(lpdiKeyboard);
-            IDirectInputDevice8_SetCooperativeLevel(lpdiKeyboard, parentVariable, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND);
-            for (i = 0; i < 100; i++) {
-                HRESULT result = IDirectInputDevice8_Acquire(lpdiKeyboard);
-                if (result != DIERR_OTHERAPPHASPRIO) {
-                    break;
-                }
-                Sleep(50);
-            }
+            DInputDeinit(sKeyboard);
+            sKeyboard = NULL;
             break;
         case IDOK:
+            stopKeyScan(hwndDlg);
             saveConfig();
             EndDialog(hwndDlg, 0);
-            IDirectInputDevice8_Unacquire(lpdiKeyboard);
-            HRESULT result = IDirectInputDevice8_SetCooperativeLevel(lpdiKeyboard, parentVariable, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND);
-            for (i = 0; i < 100; i++) {
-                HRESULT result = IDirectInputDevice8_Acquire(lpdiKeyboard);
-                if (result != DIERR_OTHERAPPHASPRIO) {
-                    break;
-                }
-                Sleep(50);
-            }
+            DInputDeinit(sKeyboard);
+            sKeyboard = NULL;
             break;
         case IDC_RESTOREDEFAULTS:
             restoreDefaults();
@@ -250,11 +327,12 @@ static BOOL CALLBACK DlgProc(HWND hwndDlg, UINT message, WPARAM wParam, LPARAM l
 
 void OpenDialog(HINSTANCE hinst, HWND parent)
 {
+    sInstance = hinst;
     parentVariable = parent;
     DialogBox(hinst, MAKEINTRESOURCE(IDD_DIALOG1), parent, DlgProc);
 }
 
-static void getEditBoxContent(HWND hwndDlg, int nIDDlgItem, byte* returnVariable) {
+static void getEditBoxContent(HWND hwndDlg, int nIDDlgItem, BYTE* returnVariable) {
     char lpch[4];
     HWND hDlgItem = GetDlgItem(hwndDlg, nIDDlgItem);
     GetWindowTextA(hDlgItem, lpch, sizeof(lpch));
@@ -279,38 +357,68 @@ static void getFloatEditBoxContent(HWND hwndDlg, int nIDDlgItem, float* returnVa
     }
 }
 
-void getConfigKey(HWND hwndDlg, int nIDDlgItem, byte* returnVariable) {
-    int i, j;
-    for (j = 0; j < 100; j++) {
-        IDirectInputDevice8_GetDeviceState(lpdiKeyboard, (sizeof(deviceState)), (LPVOID*)&deviceState);
-        deviceState[0] = 0;
-        for (i = 0; i < sizeof(deviceState); i++) {
-            if (deviceState[i] >> 7) {
-                *returnVariable = i;
-                setButtonLabel(hwndDlg, nIDDlgItem, *returnVariable);
-                break;
-            }
-        }
-        if (i < sizeof(deviceState)) {
-            break;
-        }
-        Sleep(50);
+static void getConfigKey(HWND hwndDlg, int nIDDlgItem, BYTE* returnVariable) {
+    if (sScan.running)
+        return;
+
+    sScan.dlgItem = nIDDlgItem;
+    sScan.target = returnVariable;
+    sScan.polls = 0;
+
+    if (pollKeyScan(hwndDlg))
+        return;
+
+    sScan.hFocus = SetFocus(NULL);
+    sScan.hBlocker = makeOverlay(hwndDlg);
+    if (!SetTimer(hwndDlg, TIMER_KEYSCAN, INTERVAL_KEYSCAN, NULL)) {
+        sScan.running = TRUE;
+        stopKeyScan(hwndDlg);
+        return;
     }
+    sScan.running = TRUE;
 }
 
-static void setButtonLabel(HWND hwndDlg, int nIDDlgItem, byte returnVariable) {
-    DIPROPSTRING dips;
-    dips.diph.dwSize = sizeof(dips);
-    dips.diph.dwHeaderSize = sizeof(dips.diph);
-    dips.diph.dwHow = DIPH_BYOFFSET;
+static BOOL pollKeyScan(HWND hwndDlg) {
+    int i;
+    struct DInputState state = DInputGetKeys(sKeyboard, sInstance, hwndDlg);
+    BYTE* deviceState = state.deviceState;
+    deviceState[0] = 0;
+    for (i = 0; i < (int)sizeof(state.deviceState); i++) {
+        if (deviceState[i] >> 7) {
+            *sScan.target = (BYTE)i;
+            setButtonLabel(hwndDlg, sScan.dlgItem, *sScan.target);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
 
+static void stopKeyScan(HWND hwndDlg) {
+    if (!sScan.running)
+        return;
+
+    sScan.running = FALSE;
+    KillTimer(hwndDlg, TIMER_KEYSCAN);
+
+    if (sScan.hBlocker)
+        DestroyWindow(sScan.hBlocker);
+
+    sScan.hBlocker = NULL;
+
+    if (sScan.hFocus && IsWindow(sScan.hFocus))
+        SetFocus(sScan.hFocus);
+
+    sScan.hFocus = NULL;
+}
+
+static void setButtonLabel(HWND hwndDlg, int nIDDlgItem, BYTE returnVariable) {
     HWND hDlgItem = GetDlgItem(hwndDlg, nIDDlgItem);
-    dips.diph.dwObj = returnVariable;
-    IDirectInputDevice8_GetProperty(lpdiKeyboard, DIPROP_KEYNAME, &dips.diph); //this bich refuses to be ascii so gotta use unicode functions
-    SetWindowTextW(hDlgItem, dips.wsz);
+    wchar_t* name = DInputGetKeyName(sKeyboard, returnVariable);
+    SetWindowTextW(hDlgItem, name);
+    free(name);
 }
 
-static void setEditBoxContent(HWND hwndDlg, int nIDDlgItem, byte* returnVariable) {
+static void setEditBoxContent(HWND hwndDlg, int nIDDlgItem, BYTE* returnVariable) {
     char lpch[4];
     HWND hDlgItem = GetDlgItem(hwndDlg, nIDDlgItem);
     Edit_LimitText(hDlgItem, 3);
@@ -328,36 +436,37 @@ static void setFloatEditBoxContent(HWND hwndDlg, int nIDDlgItem, float* returnVa
 }
 
 static void setListRow(HWND hwndDlg, int Index, int Key, float multX, float multY) {
-    DIPROPSTRING dips;
-    char lpch[sizeof(dips.wsz)];
     HWND hDlgItem = GetDlgItem(hwndDlg, IDC_MODIFIERS);
     LVITEMA LvItem;
+    LvItem = (LVITEMA){ 0 };
+    LvItem.mask = LVIF_TEXT;
+    LvItem.cchTextMax = 256;
 
     LvItem.iItem = Index;
     LvItem.iSubItem = 0;
     if (Key != 0) {
-        dips.diph.dwSize = sizeof(dips);
-        dips.diph.dwHeaderSize = sizeof(dips.diph);
-        dips.diph.dwHow = DIPH_BYOFFSET;
-        dips.diph.dwObj = Key;
-        IDirectInputDevice8_GetProperty(lpdiKeyboard, DIPROP_KEYNAME, &dips.diph);
-        LvItem.pszText = (char*) dips.wsz; //this bich refuses to be ascii so gotta use unicode functions
+        wchar_t* name = DInputGetKeyName(sKeyboard, Key);
+        LvItem.pszText = (char*)name; //this bich refuses to be ascii so gotta use unicode functions
         SendMessageW(hDlgItem, LVM_SETITEMW, 0, (LPARAM)&LvItem);
+        free(name);
     }
     else {
         LvItem.pszText = "Not set";
         SendMessageA(hDlgItem, LVM_SETITEMA, 0, (LPARAM)&LvItem);
     }
 
-    LvItem.iSubItem = 1;
-    _gcvt_s(lpch, sizeof(lpch), multX, 5);
-    LvItem.pszText = lpch;
-    SendMessageA(hDlgItem, LVM_SETITEMA, 0, (LPARAM)&LvItem);
+    {
+        char lpch[100];
+        LvItem.iSubItem = 1;
+        _gcvt_s(lpch, sizeof(lpch), multX, 5);
+        LvItem.pszText = lpch;
+        SendMessageA(hDlgItem, LVM_SETITEMA, 0, (LPARAM)&LvItem);
 
-    LvItem.iSubItem = 2;
-    _gcvt_s(lpch, sizeof(lpch), multY, 5);
-    LvItem.pszText = lpch;
-    SendMessageA(hDlgItem, LVM_SETITEMA, 0, (LPARAM)&LvItem);
+        LvItem.iSubItem = 2;
+        _gcvt_s(lpch, sizeof(lpch), multY, 5);
+        LvItem.pszText = lpch;
+        SendMessageA(hDlgItem, LVM_SETITEMA, 0, (LPARAM)&LvItem);
+    }
 }
 
 static void resetButtonLabels(HWND hwndDlg) {

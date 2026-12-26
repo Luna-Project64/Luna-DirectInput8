@@ -1,38 +1,32 @@
-// dllmain.c : Defines the entry point for the DLL application.
-#include "pch.h"
-
 #define PLUGIN_NAME "Luna's DirectInput8"
-#define PLUGIN_VERSION "1.0.4"
+#define PLUGIN_VERSION "2.1"
 #define PLUGIN_NAMEVER PLUGIN_NAME " v" PLUGIN_VERSION
-#define PLUGIN_REPO "https://github.com/LunaticShiN3/Luna-DirectInput8"
+#define PLUGIN_REPO "https://github.com/Luna-Project64/Luna-DirectInput8"
 
 #include "zilmar_controller_1.0.h"
 #include "directinput.h"
 #include "config.h"
 #include "gui.h"
 
-HMODULE hModuleVariable;
+#include <stdint.h>
+
 HWND hMainWindowVariable;
 
-BOOL APIENTRY DllMain( HMODULE hModule,
-                       DWORD  ul_reason_for_call,
-                       LPVOID lpReserved
-                     )
-{
-    hModuleVariable = hModule;
-    switch (ul_reason_for_call)
-    {
-    case DLL_PROCESS_ATTACH:
-    case DLL_THREAD_ATTACH:
-    case DLL_THREAD_DETACH:
-    case DLL_PROCESS_DETACH:
-        break;
-    }
-    return TRUE;
-}
+#ifndef DOWS
+extern
+#endif
+HINSTANCE DINPUT_instance;
+#define hModuleVariable DINPUT_instance
+
+static DInput* gKeyboard = NULL;
 
 EXPORT void CALL CloseDLL(void) {
-    IDirectInputDevice8_Unacquire(lpdiKeyboard);
+    if (gKeyboard)
+    {
+        DInputDeinit(gKeyboard);
+    }
+
+    DInputCloseDll();
 }
 
 EXPORT void CALL DllAbout(HWND hParent) {
@@ -65,13 +59,18 @@ EXPORT void CALL GetDllInfo(PLUGIN_INFO* PluginInfo) {
 }
 
 EXPORT void CALL GetKeys(int Control, BUTTONS* Keys) {
-    byte integerX;
-    byte integerY;
+    if (!gKeyboard)
+        return;
+
+    struct DInputState state = DInputGetKeys(gKeyboard, hModuleVariable, hMainWindowVariable);
+    BYTE* deviceState = state.deviceState;
+
+    BYTE integerX;
+    BYTE integerY;
 
     float floatX;
     float floatY;
 
-    DInputGetKeys(hModuleVariable, hMainWindowVariable);
     Keys->R_DPAD = (deviceState[config.keybindDpadRight] >> 7);
     Keys->L_DPAD = (deviceState[config.keybindDpadLeft] >> 7);
     Keys->D_DPAD = (deviceState[config.keybindDpadDown] >> 7);
@@ -129,29 +128,110 @@ EXPORT void CALL InitiateControllers(HWND hMainWindow, CONTROL Controls[4])
     {
         Controls[i].Present = FALSE; //Enables controller 1 only. Might change later.
         Controls[i].RawData = FALSE;
+        Controls[i].Plugin = 2;
     }
     Controls[0].Present = TRUE;
 
     hMainWindowVariable = hMainWindow;
-
-    DInputInit(hModuleVariable, hMainWindowVariable);
 }
 
-EXPORT void CALL RomClosed(void) {
-    //required for PJ64 2.x and newer
+EXPORT void CALL RomClosed(void)
+{
+    if (!gKeyboard)
+        return;
+
+    DInputDeinit(gKeyboard);
+    gKeyboard = NULL;
 }
 
 EXPORT void CALL RomOpen(void) {
     loadConfig();
-    IDirectInputDevice8_Unacquire(lpdiKeyboard);
-    IDirectInputDevice8_SetCooperativeLevel(lpdiKeyboard, hMainWindowVariable, DISCL_NONEXCLUSIVE | DISCL_FOREGROUND);
-    int i;
-    for (i = 0; i < 100; i++) {
-        HRESULT result = IDirectInputDevice8_Acquire(lpdiKeyboard);
-        if (result != DIERR_OTHERAPPHASPRIO) {
-            break;
-        }
-        Sleep(50);
+    gKeyboard = DInputInit(hModuleVariable, hMainWindowVariable);
+}
+
+char gPluginConfigDir[MAX_PATH] = {0};
+short Set_PluginConfigDir = 0;
+enum SettingLocation
+{
+    SettingType_ConstString = 0,
+    SettingType_ConstValue = 1,
+    SettingType_CfgFile = 2,
+    SettingType_Registry = 3,
+    SettingType_RelativePath = 4,
+    TemporarySetting = 5,
+    SettingType_RomDatabase = 6,
+    SettingType_CheatSetting = 7,
+    SettingType_GameSetting = 8,
+    SettingType_BoolVariable = 9,
+    SettingType_NumberVariable = 10,
+    SettingType_StringVariable = 11,
+    SettingType_SelectedDirectory = 12,
+    SettingType_RdbSetting = 13,
+};
+
+enum SettingDataType
+{
+    Data_DWORD = 0, Data_String = 1, Data_CPUTYPE = 2, Data_SelfMod = 3, Data_OnOff = 4, Data_YesNo = 5, Data_SaveChip = 6
+};
+
+typedef struct
+{
+    uint32_t dwSize;
+    int DefaultStartRange;
+    int SettingStartRange;
+    int MaximumSettings;
+    int NoDefault;
+    int DefaultLocation;
+    void* handle;
+
+    unsigned int(CALL* GetSetting)      (void* handle, int ID);
+    const char* (CALL* GetSettingSz)    (void* handle, int ID, char* Buffer, int BufferLen);
+    void(CALL* SetSetting)      (void* handle, int ID, unsigned int Value);
+    void(CALL* SetSettingSz)    (void* handle, int ID, const char* Value);
+    void(CALL* RegisterSetting) (void* handle, int ID, int DefaultID, enum SettingDataType Type,
+        enum SettingLocation Location, const char* Category, const char* DefaultStr, uint32_t Value);
+    void(CALL* UseUnregisteredSetting) (int ID);
+} PLUGIN_SETTINGS;
+
+typedef struct
+{
+    unsigned int(CALL* FindSystemSettingId) (void* handle, const char* Name);
+} PLUGIN_SETTINGS2;
+
+static PLUGIN_SETTINGS  g_PluginSettings;
+static PLUGIN_SETTINGS2 g_PluginSettings2;
+static inline unsigned int GetSystemSetting(short SettingID)
+{
+    return g_PluginSettings.GetSetting(g_PluginSettings.handle, SettingID);
+}
+
+static inline short FindSystemSettingId(const char* Name)
+{
+    if (g_PluginSettings2.FindSystemSettingId && g_PluginSettings.handle)
+    {
+        return (short)g_PluginSettings2.FindSystemSettingId(g_PluginSettings.handle, Name);
+    }
+    return 0;
+}
+
+EXPORT void CALL SetSettingInfo(PLUGIN_SETTINGS* info)
+{
+    g_PluginSettings = *info;
+}
+
+EXPORT void CALL SetSettingInfo2(PLUGIN_SETTINGS2* info)
+{
+    g_PluginSettings2 = *info;
+}
+
+EXPORT void CALL PluginLoaded(void)
+{
+    int pluginConfigDir = FindSystemSettingId("Config Base Dir");
+    if (pluginConfigDir)
+    {
+        const char* cfg = g_PluginSettings.GetSettingSz(g_PluginSettings.handle, pluginConfigDir, gPluginConfigDir, sizeof(gPluginConfigDir));
+        if (!cfg)
+            *gPluginConfigDir = '\0';
     }
 }
 
@@ -162,3 +242,36 @@ EXPORT void CALL RomOpen(void) {
 EXPORT void CALL WM_KeyUp(WPARAM wParam, LPARAM lParam) {
     //stuff here later
 }*/
+
+#ifdef DOWS
+#include <dlfcn.h>
+#include <stdlib.h>
+
+static BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, LPVOID reserved )
+{
+    switch(reason)
+    {
+      case DLL_PROCESS_ATTACH:
+        DINPUT_instance = hinst;
+        break;
+      case DLL_PROCESS_DETACH:
+        break;
+    }
+    return TRUE;
+}
+
+extern void dows_dll_register(const char* name, void* dllMain, HMODULE hm);
+
+__attribute__((visibility("hidden"))) IMAGE_DOS_HEADER __ImageBase;
+
+__attribute__((constructor))
+static void _enter()
+{
+    Dl_info info;
+    if (!dladdr((void *)_enter, &info))
+        abort();
+
+    dows_dll_register(info.dli_fname, (void*) DllMain, (HMODULE) &__ImageBase);
+}
+#endif
+
